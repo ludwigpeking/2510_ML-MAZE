@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Maze Pathfinding RL Web App</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        canvas { border: 1px solid black; margin: 10px; }
+        button { margin: 10px; padding: 10px 20px; font-size: 16px; }
+        button:disabled { background: #ccc; cursor: not-allowed; }
+        #container { display: flex; flex-wrap: wrap; gap: 20px; }
+        .canvas-container { text-align: center; }
+        #progress { width: 100%; height: 20px; }
+        #results { margin: 20px; }
+        #rewardChart { max-width: 400px; margin: 20px auto; }
+    </style>
+</head>
+<body>
+    <h1>Maze Pathfinding RL Project</h1>
+    <p>Train a DQN agent to navigate 10x10 mazes. Visualize training and testing; save images on demand.</p>
+    
+    <div>
+        <button id="trainBtn" onclick="trainAgent()">Train Agent (5000 episodes)</button>
+        <button id="testBtn" onclick="testAgent()" disabled>Test on Unseen Maze</button>
+        <button id="saveTestBtn" onclick="saveTestImages()" disabled>Save Test Images</button>
+    </div>
+    
+    <progress id="progress" value="0" max="100"></progress>
+    
+    <div id="container">
+        <div class="canvas-container">
+            <h2>Current Maze</h2>
+            <canvas id="mazeCanvas" width="300" height="300"></canvas>
+        </div>
+        <div class="canvas-container">
+            <h2>Agent Path</h2>
+            <canvas id="agentPathCanvas" width="300" height="300"></canvas>
+        </div>
+    </div>
+    
+    <div id="results"></div>
+    <canvas id="rewardChart" width="400" height="200"></canvas>
+    
+    <script>
+        let model = null;
+        let targetModel = null;
+        let replayBuffer = [];
+        const bufferSize = 500;
+        const batchSize = 32;
+        const gamma = 0.99;
+        const epsilon = { val: 1.0, min: 0.1, decay: 0.999 };
+        const directions = [[-1, 0], [1, 0], [0, -1], [0, 1]]; // up, down, left, right
+        let trainingHistory = { rewards: [], successRates: [] };
+        let chart = null;
+
+        // Shuffle array
+        function shuffle(array) {
+            for (let i = array.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [array[i], array[j]] = [array[j], array[i]];
+            }
+        }
+
+        // Generate maze with variable walls
+        function generateMaze(numWalls) {
+            let maze = Array(10).fill().map(() => Array(10).fill(0));
+            let positions = [...Array(100).keys()];
+            shuffle(positions);
+            for (let i = 0; i < numWalls; i++) {
+                let pos = positions[i];
+                let r = Math.floor(pos / 10);
+                let c = pos % 10;
+                maze[r][c] = 1; // wall
+            }
+            let openPos = positions.slice(numWalls);
+            let startIdx = Math.floor(Math.random() * openPos.length);
+            let startPos = openPos[startIdx];
+            let startR = Math.floor(startPos / 10);
+            let startC = startPos % 10;
+            maze[startR][startC] = 2; // start
+            openPos.splice(startIdx, 1);
+            let endIdx = Math.floor(Math.random() * openPos.length);
+            let endPos = openPos[endIdx];
+            let endR = Math.floor(endPos / 10);
+            let endC = endPos % 10;
+            maze[endR][endC] = 3; // end
+            return maze;
+        }
+
+        // Find position
+        function findPosition(maze, val) {
+            for (let r = 0; r < 10; r++) {
+                for (let c = 0; c < 10; c++) {
+                    if (maze[r][c] === val) return [r, c];
+                }
+            }
+        }
+
+        // Generate valid maze
+        function generateValidMaze(numWalls) {
+            while (true) {
+                let maze = generateMaze(numWalls);
+                if (findPath(maze)) return maze;
+            }
+        }
+
+        // BFS for validation
+        function findPath(maze) {
+            let start = findPosition(maze, 2);
+            let end = findPosition(maze, 3);
+            let queue = [start];
+            let visited = new Set([`${start[0]},${start[1]}`]);
+            let parent = new Map();
+            parent.set(`${start[0]},${start[1]}`, null);
+            while (queue.length) {
+                let [r, c] = queue.shift();
+                if (r === end[0] && c === end[1]) break;
+                for (let [dr, dc] of directions) {
+                    let nr = r + dr, nc = c + dc;
+                    if (nr >= 0 && nr < 10 && nc >= 0 && nc < 10 && maze[nr][nc] !== 1 && !visited.has(`${nr},${nc}`)) {
+                        queue.push([nr, nc]);
+                        visited.add(`${nr},${nc}`);
+                        parent.set(`${nr},${nc}`, `${r},${c}`);
+                    }
+                }
+            }
+            if (!parent.has(`${end[0]},${end[1]}`)) return null;
+            let path = [];
+            let curr = `${end[0]},${end[1]}`;
+            while (curr) {
+                let [pr, pc] = curr.split(',').map(Number);
+                path.push([pr, pc]);
+                curr = parent.get(curr);
+            }
+            path.reverse();
+            return path;
+        }
+
+        // Manhattan distance
+        function manhattanDistance(pos1, pos2) {
+            return Math.abs(pos1[0] - pos2[0]) + Math.abs(pos1[1] - pos2[1]);
+        }
+
+        // Draw maze and path
+        function drawMaze(canvasId, maze, path = [], agentPos = null) {
+            let canvas = document.getElementById(canvasId);
+            let ctx = canvas.getContext('2d');
+            let size = 30;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            for (let r = 0; r < 10; r++) {
+                for (let c = 0; c < 10; c++) {
+                    if (maze[r][c] === 1) ctx.fillStyle = 'black';
+                    else if (maze[r][c] === 2) ctx.fillStyle = 'green';
+                    else if (maze[r][c] === 3) ctx.fillStyle = 'red';
+                    else ctx.fillStyle = 'white';
+                    ctx.fillRect(c * size, r * size, size, size);
+                    ctx.strokeStyle = 'gray';
+                    ctx.strokeRect(c * size, r * size, size, size);
+                }
+            }
+            if (path.length) {
+                ctx.strokeStyle = 'blue';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                for (let i = 0; i < path.length; i++) {
+                    let [pr, pc] = path[i];
+                    if (i === 0) ctx.moveTo(pc * size + size / 2, pr * size + size / 2);
+                    else ctx.lineTo(pc * size + size / 2, pr * size + size / 2);
+                }
+                ctx.stroke();
+            }
+            if (agentPos) {
+                ctx.fillStyle = 'yellow';
+                ctx.fillRect(agentPos[1] * size + 5, agentPos[0] * size + 5, size - 10, size - 10);
+            }
+        }
+
+        // Save canvases
+        function saveTestImages() {
+            saveCanvas('mazeCanvas', 'test/maze_test.png');
+            saveCanvas('agentPathCanvas', 'test/agent_path.png');
+        }
+
+        function saveCanvas(canvasId, filename) {
+            let canvas = document.getElementById(canvasId);
+            let link = document.createElement('a');
+            link.download = filename;
+            link.href = canvas.toDataURL('image/png');
+            link.click();
+        }
+
+        // One-hot encode state with local view
+        function toOneHot(maze, agentPos) {
+            let oneHot = Array(10).fill().map(() => Array(10).fill().map(() => Array(6).fill(0))); // +1 for local view
+            for (let r = 0; r < 10; r++) {
+                for (let c = 0; c < 10; c++) {
+                    let type = maze[r][c];
+                    oneHot[r][c][type] = 1;
+                }
+            }
+            oneHot[agentPos[0]][agentPos[1]][4] = 1; // Agent
+            // 3x3 local view as 6th channel (1 for walls, 0 for open/end/start)
+            for (let dr = -1; dr <= 1; dr++) {
+                for (let dc = -1; dc <= 1; dc++) {
+                    let nr = agentPos[0] + dr, nc = agentPos[1] + dc;
+                    if (nr >= 0 && nr < 10 && nc >= 0 && nc < 10) {
+                        oneHot[nr][nc][5] = maze[nr][nc] === 1 ? 1 : 0;
+                    }
+                }
+            }
+            return oneHot;
+        }
+
+        // Create DQN model
+        function createModel() {
+            const model = tf.sequential();
+            model.add(tf.layers.conv2d({ inputShape: [10, 10, 6], filters: 16, kernelSize: 3, padding: 'same', activation: 'relu' }));
+            model.add(tf.layers.conv2d({ filters: 32, kernelSize: 3, padding: 'same', activation: 'relu' }));
+            model.add(tf.layers.conv2d({ filters: 16, kernelSize: 3, padding: 'same', activation: 'relu' }));
+            model.add(tf.layers.flatten());
+            model.add(tf.layers.dense({ units: 64, activation: 'relu' }));
+            model.add(tf.layers.dense({ units: 4 })); // Q-values
+            model.compile({ optimizer: tf.train.adam(0.001), loss: 'meanSquaredError' });
+            return model;
+        }
+
+        // Train agent with curriculum
+        async function trainAgent() {
+            document.getElementById('trainBtn').disabled = true;
+            document.getElementById('progress').value = 0;
+            trainingHistory.rewards = [];
+            trainingHistory.successRates = [];
+            model = createModel();
+            targetModel = createModel();
+            targetModel.setWeights(model.getWeights());
+            replayBuffer = [];
+            epsilon.val = 1.0;
+            const episodes = 5000;
+            let totalReward = 0;
+            let successes = 0;
+            for (let ep = 0; ep < episodes; ep++) {
+                let numWalls = ep < 1000 ? 3 : ep < 2000 ? 5 : ep < 3000 ? 7 : ep < 4000 ? 9 : 10; // Curriculum
+                let maze = generateValidMaze(numWalls);
+                let state = findPosition(maze, 2);
+                let end = findPosition(maze, 3);
+                let done = false;
+                let epReward = 0;
+                let path = [state.slice()];
+                let prevDistance = manhattanDistance(state, end);
+                while (!done) {
+                    let stateTensor = tf.tensor4d([toOneHot(maze, state)], [1, 10, 10, 6]);
+                    let action;
+                    if (Math.random() < epsilon.val) {
+                        action = Math.floor(Math.random() * 4);
+                    } else {
+                        let qValues = model.predict(stateTensor);
+                        action = qValues.argMax(1).dataSync()[0];
+                        tf.dispose(qValues);
+                    }
+                    let [dr, dc] = directions[action];
+                    let nextState = [state[0] + dr, state[1] + dc];
+                    let reward = -0.1;
+                    if (nextState[0] < 0 || nextState[0] >= 10 || nextState[1] < 0 || nextState[1] >= 10 || maze[nextState[0]][nextState[1]] === 1) {
+                        reward = -5;
+                        nextState = state;
+                    } else if (maze[nextState[0]][nextState[1]] === 3) {
+                        reward = 100;
+                        done = true;
+                        successes++;
+                    } else {
+                        let newDistance = manhattanDistance(nextState, end);
+                        if (newDistance < prevDistance) {
+                            reward += 10 * (1 - newDistance / prevDistance); // Distance bonus
+                        }
+                        prevDistance = newDistance;
+                    }
+                    epReward += reward;
+                    let nextStateTensor = tf.tensor4d([toOneHot(maze, nextState)], [1, 10, 10, 6]);
+                    replayBuffer.push({ state: toOneHot(maze, state), action, reward, nextState: toOneHot(maze, nextState), done });
+                    if (replayBuffer.length > bufferSize) {
+                        replayBuffer.shift();
+                    }
+                    state = nextState;
+                    path.push(state.slice());
+                    if (path.length > 100) { done = true; reward = -20; }
+                    tf.dispose([stateTensor, nextStateTensor]);
+                }
+                totalReward += epReward;
+                if ((ep + 1) % 50 === 0) {
+                    trainingHistory.rewards.push(totalReward / 50);
+                    trainingHistory.successRates.push(successes / 50);
+                    totalReward = 0;
+                    successes = 0;
+                    updateRewardChart();
+                    if (replayBuffer.length >= batchSize) await trainOnBatch();
+                }
+                if ((ep + 1) % 100 === 0) targetModel.setWeights(model.getWeights());
+                epsilon.val = Math.max(epsilon.min, epsilon.val * epsilon.decay);
+                document.getElementById('progress').value = ((ep + 1) / episodes) * 100;
+                await tf.nextFrame();
+            }
+            document.getElementById('results').innerHTML += `
+                <p>Agent trained! Average final reward: ${trainingHistory.rewards[trainingHistory.rewards.length - 1].toFixed(2)}</p>
+                <p>Final success rate: ${(trainingHistory.successRates[trainingHistory.successRates.length - 1] * 100).toFixed(2)}%</p>
+            `;
+            document.getElementById('trainBtn').disabled = false;
+            document.getElementById('testBtn').disabled = false;
+            replayBuffer = [];
+        }
+
+        // Train on replay batch
+        async function trainOnBatch() {
+            let batchIdx = Array.from({length: batchSize}, () => Math.floor(Math.random() * replayBuffer.length));
+            let states = tf.tensor4d(batchIdx.map(i => replayBuffer[i].state), [batchSize, 10, 10, 6]);
+            let nextStates = tf.tensor4d(batchIdx.map(i => replayBuffer[i].nextState), [batchSize, 10, 10, 6]);
+            let qNext = targetModel.predict(nextStates);
+            let qTarget = model.predict(states).dataSync();
+            let maxQNext = qNext.max(1).dataSync();
+            for (let i = 0; i < batchSize; i++) {
+                let { action, reward, done } = replayBuffer[batchIdx[i]];
+                qTarget[i * 4 + action] = reward + (done ? 0 : gamma * maxQNext[i]);
+            }
+            await model.fit(states, tf.tensor2d(qTarget, [batchSize, 4]), { epochs: 1, verbose: 0 });
+            tf.dispose([states, nextStates, qNext]);
+        }
+
+        // Test agent
+        async function testAgent() {
+            let maze = generateValidMaze(10);
+            drawMaze('mazeCanvas', maze);
+            let state = findPosition(maze, 2);
+            let path = [state.slice()];
+            let done = false;
+            let steps = 0;
+            while (!done && steps < 100) {
+                let stateTensor = tf.tensor4d([toOneHot(maze, state)], [1, 10, 10, 6]);
+                let qValues = model.predict(stateTensor);
+                let action = qValues.argMax(1).dataSync()[0];
+                let [dr, dc] = directions[action];
+                let nextState = [state[0] + dr, state[1] + dc];
+                if (nextState[0] < 0 || nextState[0] >= 10 || nextState[1] < 0 || nextState[1] >= 10 || maze[nextState[0]][nextState[1]] === 1) {
+                    nextState = state;
+                } else if (maze[nextState[0]][nextState[1]] === 3) {
+                    done = true;
+                }
+                state = nextState;
+                path.push(state.slice());
+                steps++;
+                drawMaze('agentPathCanvas', maze, path, state);
+                await new Promise(resolve => setTimeout(resolve, 100));
+                tf.dispose([stateTensor, qValues]);
+            }
+            let truePath = findPath(maze);
+            let trueLength = truePath ? truePath.length : 'Unsolvable';
+            let effectiveness = done ? (steps <= trueLength ? 'Better or equal' : 'Worse') : 'Invalid';
+            document.getElementById('results').innerHTML += `
+                <p>Test Results:</p>
+                <p>True Path Length: ${trueLength}</p>
+                <p>Agent Path Length: ${steps}</p>
+                <p>Effectiveness: ${effectiveness}</p>
+            `;
+            document.getElementById('saveTestBtn').disabled = false;
+        }
+
+        // Update reward chart
+        function updateRewardChart() {
+            const ctx = document.getElementById('rewardChart').getContext('2d');
+            if (chart) chart.destroy();
+            chart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: trainingHistory.rewards.map((_, i) => (i + 1) * 50),
+                    datasets: [
+                        { label: 'Avg Reward (per 50 eps)', data: trainingHistory.rewards, borderColor: '#36a2eb', fill: false },
+                        { label: 'Success Rate (per 50 eps)', data: trainingHistory.successRates.map(x => x * 100), borderColor: '#ff6384', fill: false }
+                    ]
+                },
+                options: { responsive: true, scales: { x: { title: { display: true, text: 'Episodes' } }, y: { title: { display: true, text: 'Value' } } } }
+            });
+        }
+    </script>
+</body>
+</html>

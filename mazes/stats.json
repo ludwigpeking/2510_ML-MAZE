@@ -1,0 +1,6 @@
+{
+  "total_mazes": 500,
+  "train_mazes": 400,
+  "test_mazes": 100,
+  "solvable": 0.828
+}
